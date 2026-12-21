@@ -1,0 +1,130 @@
+{
+  "id": "com_oparada_BallistaCore",
+  "name": "Ballista Core",
+  "version": "1.0.0",
+  "author": "oparada1988",
+  "license": "GPL-3.0-or-later",
+  "runtime": "ballista",
+  "min_ballista_version": "0.4.2",
+  "repository": "https://github.com/oparada1988/Ballista-Core",
+  "entrypoint": {
+    "linux-x86_64": "bin/linux-x86_64/ballista-core",
+    "linux-aarch64": "bin/linux-aarch64/ballista-core"
+  },
+  "icon": "assets/icon.png",
+  "thumbnail": "assets/thumbnail.png",
+  "short_description": "Official built-in Ballista Core actions suite — delivers live updates to Calendar, Clock, Deck Control, Key Lights, Media, Soundboard, System Metrics, Volume Control, and more.",
+  "description": "The official all-in-one Ballista Core Actions pack.\n\nAll 14 core actions ship built into Ballista out of the box and work offline with zero setup. Installing or updating Ballista Core through the Ballista Store hot-reloads the entire built-in core suite immediately — delivering new core actions, fixes, and enhancements without requiring a full Ballista application release.",
+  "tags": [
+    "Core",
+    "Official",
+    "System",
+    "Utility",
+    "Native Rust"
+  ],
+  "surfaces": [
+    "keys",
+    "dials",
+    "touchscreen"
+  ],
+  "actions": [
+    {
+      "id": "ballista.calendar",
+      "name": "Calendar",
+      "description": "Today's date and color-coded agenda from Desktop Online Accounts or ICS feeds with paged keys and vertical-scrolling dials.",
+      "icon": "x-office-calendar-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.clock",
+      "name": "Clock",
+      "description": "Crisp native Digital or Analog clock with 12/24h, date, and timezone support.",
+      "icon": "preferences-system-time-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.deck_control",
+      "name": "Deck Control",
+      "description": "Switch pages, change profiles, adjust hardware brightness, or sleep/wake your deck.",
+      "icon": "ballista-tray-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.folder",
+      "name": "Folder",
+      "description": "Group actions into nested folders with an automatic Back key.",
+      "icon": "folder-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "ballista.hotkey",
+      "name": "Hotkey & Text",
+      "description": "Send keyboard shortcuts or type text on keys, or bind 3 rotary jog shortcuts (CCW / Press / CW) on dials.",
+      "icon": "input-keyboard-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.key_lights",
+      "name": "Key Lights",
+      "description": "Control one or multiple Elgato Key Lights by IP: toggle power, set/adjust brightness, color temperature, and presets on keys or dials.",
+      "icon": "display-brightness-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.launcher",
+      "name": "Launcher",
+      "description": "Launch an installed desktop application, website URL, or file/folder.",
+      "icon": "view-app-grid-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "ballista.media",
+      "name": "Media",
+      "description": "Native MPRIS2 media control (Play/Pause, Next, Previous, Stop, and Track Info with album art).",
+      "icon": "audio-x-generic-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.multi_action",
+      "name": "Multi-Action",
+      "description": "Run an ordered sequence of actions and delays with one press (supports 2-state toggle).",
+      "icon": "view-list-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "ballista.run_command",
+      "name": "Run Command",
+      "description": "Execute a shell or terminal command with optional live stdout feedback.",
+      "icon": "utilities-terminal-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "ballista.soundboard",
+      "name": "Soundboard",
+      "description": "Play audio clips (WAV, FLAC, MP3, M4A) with Fade In/Out, per-clip Volume, and PipeWire output routing.",
+      "icon": "ballista-soundboard-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.system_metrics",
+      "name": "System Metrics",
+      "description": "Live CPU, RAM, temperature, disk, GPU, or uptime readouts as Percentage, Usage, Live Graph, or Radial Gauge.",
+      "icon": "utilities-system-monitor-symbolic",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "ballista.timer_dial",
+      "name": "Timer & Pomodoro",
+      "description": "Dial-exclusive countdown timer & Pomodoro widget: rotate to set duration, press to start/pause, tap to reset.",
+      "icon": "alarm-symbolic",
+      "surfaces": ["dials"]
+    },
+    {
+      "id": "ballista.volume",
+      "name": "Volume Control",
+      "description": "Native PipeWire output, input, and application volume with DX Radial & Slider dials, live VU meter, dual-device switching, and 1x2 vertical key sliders.",
+      "icon": "audio-volume-high-symbolic",
+      "surfaces": ["keys", "dials"]
+    }
+  ]
+}
