@@ -7,7 +7,7 @@ use crate::plugins::ballista_core::BallistaCorePlugin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreDeckCtx {
@@ -98,6 +98,22 @@ pub enum CoreRpcResponse {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreRpcRequestEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<u64>,
+    #[serde(flatten)]
+    pub body: CoreRpcRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreRpcResponseEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<u64>,
+    #[serde(flatten)]
+    pub body: CoreRpcResponse,
 }
 
 pub struct CoreRpcServer {
@@ -296,11 +312,42 @@ impl CoreRpcServer {
     }
 }
 
+/// Duplicates process stdin/stdout onto private `FD_CLOEXEC` descriptors for exclusive RPC use,
+/// then redirects FD 0 -> `/dev/null` and FD 1 -> FD 2 (`stderr`).
+/// This prevents any spawned child process, grandchild GUI app, `println!`, or C library write
+/// from ever injecting stray lines into or reading from the JSON-RPC pipe.
+fn take_isolated_rpc_io() -> (Box<dyn BufRead>, Box<dyn Write>) {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let reader: Box<dyn BufRead> = unsafe {
+        let in_fd = libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3);
+        if in_fd >= 0 {
+            if let Ok(devnull) = std::fs::File::open("/dev/null") {
+                let _ = libc::dup2(devnull.as_raw_fd(), libc::STDIN_FILENO);
+            }
+            let file = std::fs::File::from_raw_fd(in_fd);
+            Box::new(BufReader::new(file))
+        } else {
+            Box::new(BufReader::new(std::io::stdin()))
+        }
+    };
+
+    let writer: Box<dyn Write> = unsafe {
+        let out_fd = libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3);
+        if out_fd >= 0 {
+            let _ = libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO);
+            let file = std::fs::File::from_raw_fd(out_fd);
+            Box::new(BufWriter::new(file))
+        } else {
+            Box::new(std::io::stdout())
+        }
+    };
+
+    (reader, writer)
+}
+
 pub fn run_rpc_stdio() {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    let (mut reader, mut writer) = take_isolated_rpc_io();
     let mut server = CoreRpcServer::new();
     let mut line = String::new();
 
@@ -313,16 +360,34 @@ pub fn run_rpc_stdio() {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let resp = match serde_json::from_str::<CoreRpcRequest>(trimmed) {
-                    Ok(req) => server.handle(req),
-                    Err(e) => CoreRpcResponse::Error {
-                        message: format!("Invalid RPC request: {e}"),
+                let resp_env = match serde_json::from_str::<CoreRpcRequestEnvelope>(trimmed) {
+                    Ok(env) => CoreRpcResponseEnvelope {
+                        req_id: env.req_id,
+                        body: server.handle(env.body),
                     },
-                };
-                if let Ok(json) = serde_json::to_string(&resp) {
-                    if writeln!(writer, "{json}").is_err() || writer.flush().is_err() {
-                        break;
+                    Err(e) => {
+                        let req_id = serde_json::from_str::<Value>(trimmed)
+                            .ok()
+                            .and_then(|v| v.get("req_id").and_then(|x| x.as_u64()));
+                        CoreRpcResponseEnvelope {
+                            req_id,
+                            body: CoreRpcResponse::Error {
+                                message: format!("Invalid RPC request: {e}"),
+                            },
+                        }
                     }
+                };
+                let json = serde_json::to_string(&resp_env).unwrap_or_else(|e| {
+                    serde_json::to_string(&CoreRpcResponseEnvelope {
+                        req_id: resp_env.req_id,
+                        body: CoreRpcResponse::Error {
+                            message: format!("RPC response serialization error: {e}"),
+                        },
+                    })
+                    .unwrap_or_else(|_| r#"{"op":"error","message":"serialization failed"}"#.into())
+                });
+                if writeln!(writer, "{json}").is_err() || writer.flush().is_err() {
+                    break;
                 }
             }
             Err(_) => break,
@@ -434,5 +499,46 @@ mod tests {
             srv.handle(CoreRpcRequest::DestroySlot { slot_id: 1 }),
             CoreRpcResponse::Ack
         ));
+    }
+
+    #[test]
+    fn rpc_envelope_preserves_req_id_and_legacy_compatibility() {
+        // Legacy request without req_id (e.g. Ballista v0.4.3)
+        let legacy_req: CoreRpcRequestEnvelope =
+            serde_json::from_str(r#"{"op":"describe"}"#).expect("parse legacy describe");
+        assert_eq!(legacy_req.req_id, None);
+        assert!(matches!(legacy_req.body, CoreRpcRequest::Describe));
+
+        let legacy_resp = CoreRpcResponseEnvelope {
+            req_id: None,
+            body: CoreRpcResponse::Ack,
+        };
+        let legacy_json = serde_json::to_string(&legacy_resp).expect("serialize legacy ack");
+        assert!(!legacy_json.contains("req_id"));
+        assert!(legacy_json.contains(r#""op":"ack""#));
+
+        // Correlated request with req_id (Ballista v0.5.0+)
+        let corr_req = CoreRpcRequestEnvelope {
+            req_id: Some(77),
+            body: CoreRpcRequest::DestroySlot { slot_id: 9 },
+        };
+        let corr_req_json = serde_json::to_string(&corr_req).expect("serialize corr req");
+        let parsed_req: CoreRpcRequestEnvelope =
+            serde_json::from_str(&corr_req_json).expect("parse corr req");
+        assert_eq!(parsed_req.req_id, Some(77));
+        assert!(matches!(
+            parsed_req.body,
+            CoreRpcRequest::DestroySlot { slot_id: 9 }
+        ));
+
+        let corr_resp = CoreRpcResponseEnvelope {
+            req_id: Some(77),
+            body: CoreRpcResponse::Ack,
+        };
+        let corr_resp_json = serde_json::to_string(&corr_resp).expect("serialize corr resp");
+        let parsed_resp: CoreRpcResponseEnvelope =
+            serde_json::from_str(&corr_resp_json).expect("parse corr resp");
+        assert_eq!(parsed_resp.req_id, Some(77));
+        assert!(matches!(parsed_resp.body, CoreRpcResponse::Ack));
     }
 }

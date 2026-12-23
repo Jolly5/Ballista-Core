@@ -1,6 +1,6 @@
 [package]
 name = "ballista-core"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 description = "Official Ballista Core actions pack — all built-in Ballista actions delivered as a Market-updatable native Rust binary"
 authors = ["Oscar Parada"]
