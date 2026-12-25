@@ -40,6 +40,10 @@ pub enum CoreSlotEvent {
     ButtonClicked { row_idx: usize },
 }
 
+fn default_has_visible_label() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CoreRpcRequest {
@@ -67,6 +71,8 @@ pub enum CoreRpcRequest {
         width: i32,
         height: i32,
         surface: SlotSurface,
+        #[serde(default = "default_has_visible_label")]
+        has_visible_label: bool,
     },
 }
 
@@ -241,6 +247,7 @@ impl CoreRpcServer {
                 width,
                 height,
                 surface,
+                has_visible_label,
             } => {
                 let iw = width.clamp(16, 1600);
                 let ih = height.clamp(16, 1600);
@@ -270,7 +277,9 @@ impl CoreRpcServer {
                             argb32_b64: String::new(),
                         };
                     };
-                    action.render_visual_for_surface(&cr, iw as f64, ih as f64, surface)
+                    crate::native_sdk::with_render_label_visibility(has_visible_label, || {
+                        action.render_visual_for_surface(&cr, iw as f64, ih as f64, surface)
+                    })
                 };
                 if !painted {
                     return CoreRpcResponse::Rendered {
@@ -487,6 +496,7 @@ mod tests {
             width: 200,
             height: 100,
             surface: SlotSurface::Dial,
+            has_visible_label: true,
         })
         else {
             panic!("expected Rendered");
