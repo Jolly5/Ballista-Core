@@ -5,6 +5,7 @@ use crate::native_sdk::plugin::{
 use crate::plugins::ballista_core::system_metrics::{draw_cairo_text, draw_pill, parse_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -303,6 +304,11 @@ pub fn elgato_http_request(
         .map_err(|e| format!("Write failed to {host}:{port}: {e}"))?;
     let _ = stream.flush();
 
+    let mut content_length = 256 * 1024;
+    let mut headers_read: bool = false;
+    let mut status_line: &str;
+    let mut status_code: u16 = 500;
+    let mut is_chunked: bool = false;
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
     loop {
@@ -310,48 +316,93 @@ pub fn elgato_http_request(
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
-                if raw.len() > 256 * 1024 {
+
+                // Try parse headers already if present
+                if !headers_read &&
+                    let Some((cow_headers, rest)) = try_split_headers_section(&raw) {
+                    let local_headers = cow_headers.to_string();
+                    headers_read = true;
+                    let remaining = rest.to_vec();
+
+                    // Parse relevant headers
+                    status_line = local_headers.lines().next().unwrap_or("");
+                    status_code = status_line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|c| c.parse::<u16>().ok())
+                        .ok_or_else(|| format!("Missing HTTP status from {host}:{port}"))?;
+
+                    is_chunked = local_headers.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+                            && l.to_ascii_lowercase().contains("chunked")
+                    });
+
+                    let content_length_opt = local_headers
+                        .lines()
+                        .find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(cl) = content_length_opt {
+                        content_length = cl
+                    }
+
+                    // Fill raw with only the HTTP body
+                    raw.clear();
+                    raw.extend_from_slice(&remaining);
+                }
+
+                if raw.len() >= content_length {
                     break;
                 }
             }
             Err(e)
-                if matches!(
+            if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
-            {
-                if !raw.is_empty() {
-                    break;
+                {
+                    if !raw.is_empty() {
+                        break;
+                    }
+                    return Err(format!("Timeout waiting for {host}:{port}"));
                 }
-                return Err(format!("Timeout waiting for {host}:{port}"));
-            }
             Err(e) => return Err(format!("Read error from {host}:{port}: {e}")),
         }
     }
 
-    let raw_str = String::from_utf8_lossy(&raw);
-    let (headers, resp_body) = raw_str
-        .split_once("\r\n\r\n")
-        .or_else(|| raw_str.split_once("\n\n"))
-        .ok_or_else(|| format!("Malformed HTTP response from {host}:{port}"))?;
+    if !headers_read { // Headers were never provided
+        return Err(format!("Malformed HTTP response from {host}:{port}"));
+    }
 
-    let status_line = headers.lines().next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| format!("Missing HTTP status from {host}:{port}"))?;
-
-    let is_chunked = headers
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let resp_body = String::from_utf8_lossy(&raw);
     let decoded_body = if is_chunked {
-        decode_http_chunked(resp_body)
+        decode_http_chunked(resp_body.as_ref())
     } else {
         resp_body.to_string()
     };
 
     Ok((status_code, decoded_body))
+}
+
+fn try_split_headers_section(raw_bytes: &[u8]) -> Option<(Cow<'_, str>, &[u8])> {
+    let (v, separator_len) = find_first_occurrence(raw_bytes, b"\r\n\r\n")
+        .map(|v| (v, 4))
+        .or_else(|| find_first_occurrence(raw_bytes, b"\n\n").map(|v| (v, 2)))?;
+
+    let raw_headers = String::from_utf8_lossy(&raw_bytes[..v]);
+
+    Some((raw_headers, &raw_bytes[v + separator_len..]))
+}
+
+fn find_first_occurrence(raw_bytes: &[u8], search: &[u8]) -> Option<usize> {
+    raw_bytes
+        .windows(search.len())
+        .position(|window| window == search)
 }
 
 fn decode_http_chunked(input: &str) -> String {
