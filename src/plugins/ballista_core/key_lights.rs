@@ -5,7 +5,6 @@ use crate::native_sdk::plugin::{
 use crate::plugins::ballista_core::system_metrics::{draw_cairo_text, draw_pill, parse_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -304,11 +303,11 @@ pub fn elgato_http_request(
         .map_err(|e| format!("Write failed to {host}:{port}: {e}"))?;
     let _ = stream.flush();
 
-    let mut content_length = 256 * 1024;
-    let mut headers_read: bool = false;
-    let mut status_line: &str;
+    const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
+    let mut expected_body_len: Option<usize> = None;
+    let mut headers_read = false;
     let mut status_code: u16 = 500;
-    let mut is_chunked: bool = false;
+    let mut is_chunked = false;
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
     loop {
@@ -317,15 +316,13 @@ pub fn elgato_http_request(
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
 
-                // Try parse headers already if present
-                if !headers_read &&
-                    let Some((cow_headers, rest)) = try_split_headers_section(&raw) {
-                    let local_headers = cow_headers.to_string();
+                // Parse HTTP headers as soon as the header terminator arrives so we do not
+                // stall waiting for lights that ignore `Connection: close`.
+                if !headers_read && let Some((header_end, body_start)) = find_headers_end(&raw) {
+                    let local_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
                     headers_read = true;
-                    let remaining = rest.to_vec();
 
-                    // Parse relevant headers
-                    status_line = local_headers.lines().next().unwrap_or("");
+                    let status_line = local_headers.lines().next().unwrap_or("");
                     status_code = status_line
                         .split_whitespace()
                         .nth(1)
@@ -333,49 +330,65 @@ pub fn elgato_http_request(
                         .ok_or_else(|| format!("Missing HTTP status from {host}:{port}"))?;
 
                     is_chunked = local_headers.lines().any(|l| {
-                        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-                            && l.to_ascii_lowercase().contains("chunked")
+                        l.split_once(':').is_some_and(|(name, value)| {
+                            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                                && value.to_ascii_lowercase().contains("chunked")
+                        })
                     });
 
-                    let content_length_opt = local_headers
-                        .lines()
-                        .find_map(|l| {
-                            let (name, value) = l.split_once(':')?;
-                            if name.eq_ignore_ascii_case("content-length") {
-                                value.trim().parse::<usize>().ok()
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(cl) = content_length_opt {
-                        content_length = cl
+                    if matches!(status_code, 204 | 304) || method.eq_ignore_ascii_case("HEAD") {
+                        expected_body_len = Some(0);
+                    } else if !is_chunked {
+                        expected_body_len = local_headers
+                            .lines()
+                            .find_map(|l| {
+                                let (name, value) = l.split_once(':')?;
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|cl| cl.min(MAX_HTTP_RESPONSE_BYTES));
                     }
 
-                    // Fill raw with only the HTTP body
-                    raw.clear();
-                    raw.extend_from_slice(&remaining);
+                    // Keep only the HTTP body bytes in `raw`
+                    raw.drain(..body_start);
                 }
 
-                if raw.len() >= content_length {
+                if headers_read {
+                    if let Some(cl) = expected_body_len
+                        && raw.len() >= cl
+                    {
+                        raw.truncate(cl);
+                        break;
+                    }
+                    if is_chunked && is_chunked_body_complete(&raw) {
+                        break;
+                    }
+                }
+
+                if raw.len() >= MAX_HTTP_RESPONSE_BYTES {
+                    raw.truncate(MAX_HTTP_RESPONSE_BYTES);
                     break;
                 }
             }
             Err(e)
-            if matches!(
+                if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
-                {
-                    if !raw.is_empty() {
-                        break;
-                    }
-                    return Err(format!("Timeout waiting for {host}:{port}"));
+            {
+                if headers_read || !raw.is_empty() {
+                    break;
                 }
+                return Err(format!("Timeout waiting for {host}:{port}"));
+            }
             Err(e) => return Err(format!("Read error from {host}:{port}: {e}")),
         }
     }
 
-    if !headers_read { // Headers were never provided
+    if !headers_read {
         return Err(format!("Malformed HTTP response from {host}:{port}"));
     }
 
@@ -383,26 +396,53 @@ pub fn elgato_http_request(
     let decoded_body = if is_chunked {
         decode_http_chunked(resp_body.as_ref())
     } else {
-        resp_body.to_string()
+        resp_body.into_owned()
     };
 
     Ok((status_code, decoded_body))
 }
 
-fn try_split_headers_section(raw_bytes: &[u8]) -> Option<(Cow<'_, str>, &[u8])> {
-    let (v, separator_len) = find_first_occurrence(raw_bytes, b"\r\n\r\n")
-        .map(|v| (v, 4))
-        .or_else(|| find_first_occurrence(raw_bytes, b"\n\n").map(|v| (v, 2)))?;
-
-    let raw_headers = String::from_utf8_lossy(&raw_bytes[..v]);
-
-    Some((raw_headers, &raw_bytes[v + separator_len..]))
+fn find_headers_end(raw_bytes: &[u8]) -> Option<(usize, usize)> {
+    let crlf = find_first_occurrence(raw_bytes, b"\r\n\r\n").map(|pos| (pos, pos + 4));
+    let lf = find_first_occurrence(raw_bytes, b"\n\n").map(|pos| (pos, pos + 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn find_first_occurrence(raw_bytes: &[u8], search: &[u8]) -> Option<usize> {
     raw_bytes
         .windows(search.len())
         .position(|window| window == search)
+}
+
+fn is_chunked_body_complete(body: &[u8]) -> bool {
+    let mut rest = body;
+    loop {
+        let Some(crlf_pos) = find_first_occurrence(rest, b"\r\n") else {
+            return false;
+        };
+        let len_line = String::from_utf8_lossy(&rest[..crlf_pos]);
+        let len_hex = len_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
+            return false;
+        };
+        let after_len = &rest[crlf_pos + 2..];
+        if chunk_len == 0 {
+            return after_len.starts_with(b"\r\n")
+                || find_first_occurrence(after_len, b"\r\n\r\n").is_some();
+        }
+        let Some(next_offset) = chunk_len.checked_add(2) else {
+            return false;
+        };
+        if after_len.len() < next_offset {
+            return false;
+        }
+        rest = &after_len[next_offset..];
+    }
 }
 
 fn decode_http_chunked(input: &str) -> String {
@@ -2258,6 +2298,209 @@ mod tests {
                 mid_y + box_h
             );
             assert!(bar_y + bar_h < h, "bar exceeds bottom at h={h}");
+        }
+    }
+
+    #[test]
+    fn elgato_http_returns_immediately_on_content_length_without_eof() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let payload = r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":42}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            // Intentionally keep the socket open (mimicking Key Light Air ignoring Connection: close)
+            for _ in 0..40 {
+                if done_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let (status, body) = elgato_http_request(
+            "127.0.0.1",
+            port,
+            "GET",
+            "/elgato/lights",
+            None,
+            Duration::from_millis(1500),
+        )
+        .expect("request should succeed immediately without waiting for timeout");
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            r#"{"numberOfLights":1,"lights":[{"on":1,"brightness":42}]}"#
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "expected immediate return on Content-Length, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn elgato_http_handles_split_headers_chunked_204_and_oversized_cap() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        // 1. Split headers + trailing garbage beyond Content-Length
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"ok":true}"#;
+                stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len()).as_bytes())
+                    .unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                stream
+                    .write_all(format!("\r\n{}TRAILING_GARBAGE", body).as_bytes())
+                    .unwrap();
+                stream.flush().unwrap();
+            });
+            let (status, body) = elgato_http_request(
+                "127.0.0.1",
+                port,
+                "GET",
+                "/elgato/lights",
+                None,
+                Duration::from_millis(1000),
+            )
+            .unwrap();
+            let _ = handle.join();
+            assert_eq!(status, 200);
+            assert_eq!(body, r#"{"ok":true}"#);
+        }
+
+        // 2. Chunked Transfer-Encoding without EOF (socket kept open)
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_srv = Arc::clone(&done);
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n",
+                    )
+                    .unwrap();
+                stream.flush().unwrap();
+                for _ in 0..30 {
+                    if done_srv.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let start = std::time::Instant::now();
+            let (status, body) = elgato_http_request(
+                "127.0.0.1",
+                port,
+                "GET",
+                "/elgato/lights",
+                None,
+                Duration::from_millis(1500),
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            done.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            assert_eq!(status, 200);
+            assert_eq!(body, r#"{"a":1}"#);
+            assert!(elapsed < Duration::from_millis(400));
+        }
+
+        // 3. 204 No Content without Content-Length (socket kept open)
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_srv = Arc::clone(&done);
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                stream.flush().unwrap();
+                for _ in 0..30 {
+                    if done_srv.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let start = std::time::Instant::now();
+            let (status, body) = elgato_http_request(
+                "127.0.0.1",
+                port,
+                "PUT",
+                "/elgato/lights",
+                Some("{}"),
+                Duration::from_millis(1500),
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            done.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            assert_eq!(status, 204);
+            assert_eq!(body, "");
+            assert!(elapsed < Duration::from_millis(400));
+        }
+
+        // 4. Oversized Content-Length is strictly capped at 256 KiB
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n");
+                let chunk = [b'x'; 8192];
+                for _ in 0..40 {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+            let (status, body) = elgato_http_request(
+                "127.0.0.1",
+                port,
+                "GET",
+                "/elgato/lights",
+                None,
+                Duration::from_millis(1000),
+            )
+            .unwrap();
+            let _ = handle.join();
+            assert_eq!(status, 200);
+            assert_eq!(body.len(), 256 * 1024);
         }
     }
 }
