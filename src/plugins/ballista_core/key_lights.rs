@@ -39,6 +39,7 @@ const DIAL_MODES: &[&str] = &[
     "Brightness Only",
     "Temperature Only",
 ];
+const DIAL_MODE_DUAL: usize = 0;
 
 // Row indices
 const ROW_TARGET: usize = 0;
@@ -1701,7 +1702,11 @@ impl BallistaAction for KeyLightsAction {
 
     fn on_dial_press(&mut self, ctx: &mut ActionContext) {
         let svc = KeyLightService::global();
-        self.toggle_power(&svc);
+        if (self.dial_mode_idx == DIAL_MODE_DUAL) {
+            self.dial_dual_temp_active = !self.dial_dual_temp_active
+        } else {
+            self.toggle_power(&svc);
+        }
         self.last_seen_gen = svc.generation();
         ctx.mark_dirty();
     }
