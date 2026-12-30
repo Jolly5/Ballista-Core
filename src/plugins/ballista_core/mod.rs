@@ -12,6 +12,7 @@ pub mod soundboard;
 pub mod system_metrics;
 pub mod timer_dial;
 pub mod volume;
+pub mod key_lights_new;
 
 use crate::native_sdk::{
     ActionDescriptor, BallistaAction, BallistaPlugin, TargetCaps, BALLISTA_CORE_PLUGIN_ID,
