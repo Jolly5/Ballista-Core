@@ -3,14 +3,15 @@
 //! commands, and communicating with multiple key lights in parallel to achieve a quick response
 //! time.
 
+use crate::plugins::ballista_core::key_lights::KeyLightService;
 use reqwest;
 use reqwest::{Client, Error, IntoUrl, Response, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -24,31 +25,38 @@ pub enum KeyLightRequest {
     Read,
 }
 
+pub struct KeyLightEvent {
+    /// The identifier key light this event is associated with.
+    pub light: KeyLight,
+    /// The id of the request that triggered this event
+    pub request_id: u32,
+    /// The result of the key light request.
+    pub response: KeyLightRequestResult,
+}
+
 /// Represents the result of a communication attempt with a key light.
-pub enum KeyLightResponse {
-    /// The communication was successful. Contains the key light whose reponse was received,
-    /// the associated request id, and the state emitted by the device.
-    Success(KeyLight, u32, KeyLightState),
-    /// The communication was unusccessful. Contains the key light where the communication error
-    /// occurred, the request id, and the error itself.
-    Error(KeyLight, u32, Error),
+pub enum KeyLightRequestResult {
+    /// The communication was successful. Contains the state emitted by the device.
+    Success(KeyLightState),
+    /// The communication was unusccessful. Contains the underlying communication error.
+    Error(Error),
 }
 
 /// Represents the state of an Elgato Key Light.
 ///
 /// Contains its power state, brightness, and color temperature.
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct KeyLightState {
     /// Whether the light is switched on.
-    on: bool,
+    pub on: bool,
     /// The Brightness in percent (0-100).
-    brightness: u8,
+    pub brightness: u8,
     /// The color temperature in mired (143-344).
-    temperature: u16,
+    pub temperature: u16,
 }
 
 pub type KeyLight = IpAddr;
-pub type KeyLightCallback = Box<dyn Fn(&KeyLightResponse) + Send>;
+pub type KeyLightCallback = Box<dyn Fn(&KeyLightEvent) + Send>;
 type TaggedKeyLightRequest = (u32, KeyLightRequest); // Request with request id
 
 /// Represents the format in which key lights except JSON messages.
@@ -105,17 +113,17 @@ pub struct KeyLightBackend {
     runtime: Runtime,
     http_backend: Arc<KeyLightHttpBackend>,
     callbacks_registration_channel_tx: Sender<KeyLightCallback>,
-    next_request_id: Mutex<HashMap<KeyLight, u32>>
+    next_request_id: Mutex<HashMap<KeyLight, u32>>,
 }
 
 struct KeyLightHttpBackend {
     http_client: Client,
     state: Mutex<BackendState>,
-    response_channel_tx: Sender<KeyLightResponse>,
+    response_channel_tx: Sender<KeyLightEvent>,
 }
 
 impl KeyLightHttpBackend {
-    pub fn new(response_channel_tx: Sender<KeyLightResponse>) -> Self {
+    pub fn new(response_channel_tx: Sender<KeyLightEvent>) -> Self {
         Self {
             http_client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
@@ -150,9 +158,16 @@ impl BackendState {
     }
 }
 
+static KEY_LIGHT_BACKEND: OnceLock<Arc<KeyLightBackend>> = OnceLock::new();
 impl KeyLightBackend {
+    pub fn global() -> Arc<Self> {
+        KEY_LIGHT_BACKEND
+            .get_or_init(|| Arc::new(KeyLightBackend::new()))
+            .clone()
+    }
+
     /// Constructs a new KeyLightBackend. Only one instance should be built.
-    pub fn new() -> Self {
+    fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("keylight-worker")
@@ -160,7 +175,7 @@ impl KeyLightBackend {
             .build()
             .expect("Failed to create Tokio runtime");
 
-        let (tx, rx) = mpsc::channel::<KeyLightResponse>();
+        let (tx, rx) = mpsc::channel::<KeyLightEvent>();
         let (ctx, crx) = mpsc::channel::<KeyLightCallback>();
 
         let instance = Self {
@@ -209,8 +224,12 @@ impl KeyLightBackend {
                     state.pending.insert(light, (request_id, action));
                 }
                 KeyLightRequest::Read => {
-                    // Only insert reads if no action is queued for that light
-                    state.pending.entry(light).or_insert((request_id, action));
+                    // Reads do not take priority if updates are queued. Any request also
+                    // effectively acts as a read. Therefore, we reuse whatever action is already
+                    // pending, and only use the new read action if none is pending.
+                    // Then, we reinsert that action, but with the new request id.
+                    let effective_action: KeyLightRequest = state.pending.remove(&light).map(|a| a.1).unwrap_or(action);
+                    state.pending.insert(light, (request_id, effective_action));
                 }
             }
 
@@ -233,11 +252,12 @@ impl KeyLightBackend {
     /// a light arrive.
     pub fn register_callback<F>(&self, callback: F)
     where
-        F: Fn(&KeyLightResponse) + Send + 'static,
+        F: Fn(&KeyLightEvent) + Send + 'static,
     {
         if let Err(e) = self
             .callbacks_registration_channel_tx
-            .send(Box::new(callback)) {
+            .send(Box::new(callback))
+        {
             warn!("Registering a new callback unexpectedly failed: {}", e)
         }
     }
@@ -271,11 +291,8 @@ async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLight) {
             KeyLightRequest::Read => execute_elgato_read(&backend.http_client, url).await,
         };
 
-        let send_result;
-        if let Err(e) = response {
-            send_result = backend
-                .response_channel_tx
-                .send(KeyLightResponse::Error(light, request_id, e));
+        let request_result = if let Err(e) = response {
+            KeyLightRequestResult::Error(e)
         } else {
             match response
                 .unwrap()
@@ -284,17 +301,17 @@ async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLight) {
             {
                 Ok(message) => {
                     let state = KeyLightState::from_elgato_format(message);
-                    send_result = backend
-                        .response_channel_tx
-                        .send(KeyLightResponse::Success(light, request_id, state))
+                    KeyLightRequestResult::Success(state)
                 }
-                Err(e) => {
-                    send_result = backend
-                        .response_channel_tx
-                        .send(KeyLightResponse::Error(light, request_id, e))
-                }
+                Err(e) => KeyLightRequestResult::Error(e),
             }
-        }
+        };
+
+        let send_result = backend.response_channel_tx.send(KeyLightEvent {
+            light: light,
+            request_id: request_id,
+            response: request_result,
+        });
 
         if let Err(e) = send_result {
             error!(
@@ -336,7 +353,7 @@ fn lock_ignore_poison<'a, C>(backend_state: &'a Mutex<C>) -> MutexGuard<'a, C> {
 }
 
 fn dispatch_light_events(
-    response_channel_rx: Receiver<KeyLightResponse>,
+    response_channel_rx: Receiver<KeyLightEvent>,
     registration_channel_rx: Receiver<KeyLightCallback>,
 ) {
     let mut callbacks = Vec::new();
