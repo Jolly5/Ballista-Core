@@ -1,3 +1,8 @@
+//! The backend module provides an API to schedule requests to send to elgato key lights and to
+//! observe incoming responses. The backend takes care of the HTTP internals, dropping obsolete
+//! commands, and communicating with multiple key lights in parallel to achieve a quick response
+//! time.
+
 use reqwest;
 use reqwest::{Client, Error, IntoUrl, Response, Url};
 use serde::{Deserialize, Serialize};
@@ -21,12 +26,12 @@ pub enum KeyLightRequest {
 
 /// Represents the result of a communication attempt with a key light.
 pub enum KeyLightResponse {
-    /// The communication was successful. Contains the key light whose reponse was received and
-    /// the state emitted by the device.
-    Success(KeyLight, KeyLightState),
+    /// The communication was successful. Contains the key light whose reponse was received,
+    /// the associated request id, and the state emitted by the device.
+    Success(KeyLight, u32, KeyLightState),
     /// The communication was unusccessful. Contains the key light where the communication error
-    /// occurred and the error itself.
-    Error(KeyLight, Error),
+    /// occurred, the request id, and the error itself.
+    Error(KeyLight, u32, Error),
 }
 
 /// Represents the state of an Elgato Key Light.
@@ -44,6 +49,7 @@ pub struct KeyLightState {
 
 pub type KeyLight = IpAddr;
 pub type KeyLightCallback = Box<dyn Fn(&KeyLightResponse) + Send>;
+type TaggedKeyLightRequest = (u32, KeyLightRequest); // Request with request id
 
 /// Represents the format in which key lights except JSON messages.
 #[derive(Serialize, Deserialize)]
@@ -99,6 +105,7 @@ pub struct KeyLightBackend {
     runtime: Runtime,
     http_backend: Arc<KeyLightHttpBackend>,
     callbacks_registration_channel_tx: Sender<KeyLightCallback>,
+    next_request_id: Mutex<HashMap<KeyLight, u32>>
 }
 
 struct KeyLightHttpBackend {
@@ -127,7 +134,7 @@ struct BackendState {
     /// exception is if the pending command updates the light state, and the new command is a read.
     /// In that case, the read is discarded, because the update also causes the light to emit its
     /// state, essentially fulfilling what the read asked for.
-    pending: HashMap<KeyLight, KeyLightRequest>,
+    pending: HashMap<KeyLight, TaggedKeyLightRequest>,
     /// The key lights for which a worker is currently active and processing a command. It will
     /// also pick up new commands that come in for its light, meaning no new worker should be
     /// spawned for a key light when it's already registered in this list.
@@ -160,6 +167,7 @@ impl KeyLightBackend {
             runtime: runtime,
             http_backend: Arc::new(KeyLightHttpBackend::new(tx)),
             callbacks_registration_channel_tx: ctx,
+            next_request_id: Mutex::new(HashMap::new()),
         };
 
         // Spawn dispatcher thread
@@ -175,28 +183,40 @@ impl KeyLightBackend {
     /// merged. (For example, quickly requesting two updates may cause the first update to never
     /// be sent, since its effect would be superseded by the second request anyway.)
     /// However, if you have registered a callback before and then call this function, the callback
-    /// will be invoked at least once in the near future. (Unless the application is stopped)
+    /// will be invoked at least once in the near future with the result containing the request
+    /// id returned her or higher.
     ///
     /// # Arguments
     /// light: The key light to communicate with
     /// action: The request to send to the key light
-    pub fn request_action(&self, light: KeyLight, action: KeyLightRequest) {
+    /// # Returns
+    /// A request id you can use to correlate responses with this request. The request id is
+    /// a simple counter per key light.
+    pub fn request_action(&self, light: KeyLight, action: KeyLightRequest) -> u32 {
+        let request_id = {
+            let mut map = lock_ignore_poison(&self.next_request_id);
+            let id = map.entry(light).or_insert(0);
+            *id += 1;
+            *id
+        };
+
         let should_spawn = {
-            let mut state = lock_state(&self.http_backend.state);
+            let mut state = lock_ignore_poison(&self.http_backend.state);
 
             match action {
                 KeyLightRequest::Update(_) => {
                     // Insert action or override any other pending action that may be there
-                    state.pending.insert(light, action);
+                    state.pending.insert(light, (request_id, action));
                 }
                 KeyLightRequest::Read => {
                     // Only insert reads if no action is queued for that light
-                    state.pending.entry(light).or_insert(action);
+                    state.pending.entry(light).or_insert((request_id, action));
                 }
             }
 
             state.processing.insert(light)
         };
+
         // should_spawn is true only if backend_state.processing did not contain the light IP.
         // I.e., only if no task already takes care of this light. Only then we spawn one.
         if should_spawn {
@@ -205,6 +225,8 @@ impl KeyLightBackend {
                 process_light(backend, light).await;
             });
         }
+
+        request_id
     }
 
     /// Registers a callback which is invoked whenever the results of a communication attempt with
@@ -225,9 +247,9 @@ impl KeyLightBackend {
 /// are queued. Then, it removes the light from the backend processing list.
 async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLight) {
     loop {
-        let request = {
+        let (request_id, request) = {
             // Acquire lock
-            let mut state = lock_state(&backend.state);
+            let mut state = lock_ignore_poison(&backend.state);
             // Acquire current pending task for our light
             match state.pending.remove(&light) {
                 Some(x) => x,
@@ -253,7 +275,7 @@ async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLight) {
         if let Err(e) = response {
             send_result = backend
                 .response_channel_tx
-                .send(KeyLightResponse::Error(light, e));
+                .send(KeyLightResponse::Error(light, request_id, e));
         } else {
             match response
                 .unwrap()
@@ -264,12 +286,12 @@ async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLight) {
                     let state = KeyLightState::from_elgato_format(message);
                     send_result = backend
                         .response_channel_tx
-                        .send(KeyLightResponse::Success(light, state))
+                        .send(KeyLightResponse::Success(light, request_id, state))
                 }
                 Err(e) => {
                     send_result = backend
                         .response_channel_tx
-                        .send(KeyLightResponse::Error(light, e))
+                        .send(KeyLightResponse::Error(light, request_id, e))
                 }
             }
         }
@@ -305,7 +327,7 @@ async fn execute_elgato_update<U: IntoUrl>(
         .error_for_status()
 }
 
-fn lock_state<'a>(backend_state: &'a Mutex<BackendState>) -> MutexGuard<'a, BackendState> {
+fn lock_ignore_poison<'a, C>(backend_state: &'a Mutex<C>) -> MutexGuard<'a, C> {
     // A poisoned mutex is not a problem here, at worst we lost some commands or replay some
     match backend_state.lock() {
         Ok(guard) => guard,
