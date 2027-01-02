@@ -27,7 +27,7 @@ pub enum KeyLightRequest {
 
 pub struct KeyLightEvent {
     /// The identifier key light this event is associated with.
-    pub light: KeyLight,
+    pub light: KeyLightHost,
     /// The id of the request that triggered this event
     pub request_id: u32,
     /// The result of the key light request.
@@ -55,7 +55,7 @@ pub struct KeyLightState {
     pub temperature: u16,
 }
 
-pub type KeyLight = IpAddr;
+pub type KeyLightHost = IpAddr;
 pub type KeyLightCallback = Box<dyn Fn(&KeyLightEvent) + Send>;
 type TaggedKeyLightRequest = (u32, KeyLightRequest); // Request with request id
 
@@ -113,7 +113,7 @@ pub struct KeyLightBackend {
     runtime: Runtime,
     http_backend: Arc<KeyLightHttpBackend>,
     callbacks_registration_channel_tx: Sender<KeyLightCallback>,
-    next_request_id: Mutex<HashMap<KeyLight, u32>>,
+    next_request_id: Mutex<HashMap<KeyLightHost, u32>>,
 }
 
 struct KeyLightHttpBackend {
@@ -142,11 +142,11 @@ struct BackendState {
     /// exception is if the pending command updates the light state, and the new command is a read.
     /// In that case, the read is discarded, because the update also causes the light to emit its
     /// state, essentially fulfilling what the read asked for.
-    pending: HashMap<KeyLight, TaggedKeyLightRequest>,
+    pending: HashMap<KeyLightHost, TaggedKeyLightRequest>,
     /// The key lights for which a worker is currently active and processing a command. It will
     /// also pick up new commands that come in for its light, meaning no new worker should be
     /// spawned for a key light when it's already registered in this list.
-    processing: HashSet<KeyLight>,
+    processing: HashSet<KeyLightHost>,
 }
 
 impl BackendState {
@@ -207,7 +207,7 @@ impl KeyLightBackend {
     /// # Returns
     /// A request id you can use to correlate responses with this request. The request id is
     /// a simple counter per key light.
-    pub fn request_action(&self, light: KeyLight, action: KeyLightRequest) -> u32 {
+    pub fn request_action(&self, light: KeyLightHost, action: KeyLightRequest) -> u32 {
         let request_id = {
             let mut map = lock_ignore_poison(&self.next_request_id);
             let id = map.entry(light).or_insert(0);
@@ -265,7 +265,7 @@ impl KeyLightBackend {
 
 /// Worker function which sends commands queued for the given light until no more commands
 /// are queued. Then, it removes the light from the backend processing list.
-async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLight) {
+async fn process_light(backend: Arc<KeyLightHttpBackend>, light: KeyLightHost) {
     loop {
         let (request_id, request) = {
             // Acquire lock
